@@ -1,0 +1,69 @@
+name: Publish approved Tempo release
+on:
+  push:
+    branches:
+      - 'release-staging-*'
+    paths:
+      - 'release.json'
+permissions:
+  contents: write
+concurrency:
+  group: tempo-stable-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reassemble and validate approved APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,re,zipfile
+          m=json.loads(pathlib.Path('release.json').read_text())
+          assert m.get('approved') is True
+          version=m['version'];code=m['versionCode'];sha=m['sha256']
+          assert re.fullmatch(r'\d+\.\d+(?:\.\d+)?',version)
+          assert isinstance(code,int) and 0<code<2100000000
+          assert re.fullmatch(r'[0-9a-f]{64}',sha)
+          assert 0<m['bytes']<180000000 and 0<m['parts']<180
+          d=pathlib.Path('chunks');files=sorted(d.glob('*.part'))
+          assert [x.name for x in files]==[f'{i:04}.part' for i in range(m['parts'])]
+          apk=f'Tempo-{code}.apk';h=hashlib.sha256();size=0
+          with open(apk,'wb') as out:
+              for f in files:
+                  assert not f.is_symlink() and f.stat().st_size<=1048576
+                  b=f.read_bytes();out.write(b);h.update(b);size+=len(b)
+          assert size==m['bytes'] and h.hexdigest()==sha
+          with zipfile.ZipFile(apk) as z:
+              assert 'assets/runtime.zip' in z.namelist()
+              assert z.testzip() is None
+          pathlib.Path('notes.txt').write_text(str(m['notes'])[:10000]+f'\n\n<!-- tempo-sha256: {sha} -->\n')
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              f.write(f'TEMPO_VERSION={version}\nTEMPO_CODE={code}\nTEMPO_SHA={sha}\nTEMPO_APK={apk}\n')
+          PY
+          sdk=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          test -n "$sdk"
+          "$sdk" verify --print-certs "$TEMPO_APK" | grep -F 'Signer #1 certificate SHA-256 digest: 8674c043fc575b70a06009a7bee2019aa6245330e9554109633d36c8cc3cb14d'
+          "$(dirname "$sdk")/aapt2" dump badging "$TEMPO_APK" >badging.txt
+          grep -F "package: name='app.tempo.seven' versionCode='$TEMPO_CODE' versionName='$TEMPO_VERSION'" badging.txt
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$TEMPO_VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release already exists"; exit 1
+          fi
+          old=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
+          while IFS= read -r name; do
+            if [[ "$name" =~ ^Tempo-([0-9]+)\.apk$ ]]; then
+              test "$TEMPO_CODE" -gt "${BASH_REMATCH[1]}"
+            fi
+          done <<<"$old"
+          gh release create "$tag" "$TEMPO_APK" --target main --draft --title "Tempo $TEMPO_VERSION" --notes-file notes.txt
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[0].digest' | grep -Fx "sha256:$TEMPO_SHA"
+          gh release edit "$tag" --draft=false --latest
